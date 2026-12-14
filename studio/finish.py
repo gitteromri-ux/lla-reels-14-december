@@ -1,0 +1,28 @@
+"""Keep linear product pixels separate from display-referred graphics."""
+import PyOpenColorIO as ocio, OpenImageIO as oi, numpy as np, argparse, pathlib,OpenEXR
+from PIL import Image
+p=argparse.ArgumentParser()
+p.add_argument('plate',type=pathlib.Path)
+p.add_argument('output',type=pathlib.Path)
+p.add_argument('--src',default='Linear Rec.709 (sRGB)')
+p.add_argument('--ev',type=float,default=0)
+p.add_argument('--overlay',type=pathlib.Path)
+a=p.parse_args()
+if a.output.exists():raise FileExistsError(a.output)
+with OpenEXR.File(str(a.plate),header_only=True) as exr:print('EXR windows',exr.header()['dataWindow'])
+src=oi.ImageBuf(str(a.plate))
+pix=src.get_pixels(oi.FLOAT)
+if pix is None or pix.shape[-1] not in [3,4] or not np.isfinite(pix).all():raise ValueError('Need finite RGB(A) plate')
+alpha=pix[:,:,3:4].clip(0,1) if pix.shape[2]==4 else np.ones_like(pix[:,:,:1])
+rgb=np.ascontiguousarray(pix[:,:,:3]/np.maximum(alpha,1e-6)*2**a.ev,dtype=np.float32)
+cfg=ocio.Config.CreateFromBuiltinConfig('studio-config-v5.0.0_aces-v2.1_ocio-v2.6')
+proc=cfg.getProcessor(a.src,'sRGB - Display','ACES 2.0 - SDR 100 nits (Rec.709)',ocio.TRANSFORM_DIR_FORWARD).getDefaultCPUProcessor()
+proc.applyRGB(rgb)
+if not np.isfinite(rgb).all():raise ValueError('Invalid display transform')
+im=Image.fromarray(np.round(np.concatenate([rgb,alpha],axis=2).clip(0,1)*255).astype('uint8'))
+if a.overlay:
+    layer=Image.open(a.overlay).convert('RGBA')
+    if im.size!=layer.size:raise ValueError('Overlay must match placement, no automatic stretch')
+    im=Image.alpha_composite(im,layer)
+im.save(a.output,format='PNG')
+print(im.size,im.mode)
